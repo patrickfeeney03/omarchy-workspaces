@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "patrick.workspaces",
+  "name": "Named Workspaces",
+  "version": "1.0.0",
+  "author": "Patrick Feeney",
+  "description": "Workspaces with optional names and the apps open on each",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Workspaces.qml"
+  },
+  "barWidget": {
+    "displayName": "Named Workspaces",
+    "description": "Workspaces with optional names and the apps open on each",
+    "category": "Compositor",
+    "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.workspaces"
+  }
+}
