@@ -5,6 +5,7 @@ A bar widget for [Omarchy](https://omarchy.org/) that shows which apps are open 
 <img src="images/bar.png" width="540" alt="The bar: workspace 1 is named dev and shows two app icons, and workspace 3 is active">
 
 - App icons next to each workspace number
+- Drag an app's icon onto another workspace, on any monitor's bar, to move its windows there
 - Optional names, set separately for each monitor
 - The active workspace keeps its number, drawn inside its shape
 

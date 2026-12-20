@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -238,10 +239,11 @@ BarWidget {
       var app = null
       for (var j = 0; j < apps.length; j++) if (apps[j].key === key) app = apps[j]
       if (!app) {
-        app = { key: key, name: entry ? entry.name : appId, icon: root.iconFor(entry, appId), windows: [] }
+        app = { key: key, name: entry ? entry.name : appId, icon: root.iconFor(entry, appId), windows: [], addresses: [] }
         apps.push(app)
       }
       app.windows.push(window)
+      app.addresses.push(String(windows[i].address || "").replace(/^0x/, ""))
     }
     return apps
   }
@@ -271,6 +273,124 @@ BarWidget {
     } else {
       root.dispatch("hl.dsp.focus({ workspace = \"" + id + "\" })")
     }
+  }
+
+  // Moves windows to a workspace without following them there. A workspace that
+  // doesn't exist yet opens on whichever monitor the window was on, so it's
+  // then put on this bar's.
+  function moveWindows(addresses, id) {
+    var known = addresses.filter(function(address) { return /^[0-9a-f]+$/i.test(address) })
+    if (known.length === 0) return
+    root.dispatch("function()"
+      + " local fresh = not hl.get_workspace(" + id + ")"
+      + " for _, address in ipairs({ \"" + known.join("\", \"") + "\" }) do"
+      + " local window = \"address:0x\" .. address"
+      + " if hl.get_window(window) then hl.dispatch(hl.dsp.window.move({ workspace = \"" + id + "\", follow = false, window = window })) end"
+      + " end"
+      + " if fresh and hl.get_workspace(" + id + ") then hl.dispatch(hl.dsp.workspace.move({ workspace = \"" + id + "\", monitor = \"" + root.monitorName + "\" })) end"
+      + " end")
+  }
+
+  // Dragging an app's icon onto another workspace, on any monitor's bar, moves
+  // its windows there. The bar the drag began on runs it, and tells the bar
+  // under the pointer what to draw.
+  property var dragApp: null
+  property int dragFrom: -1
+  property bool dragging: false
+
+  // What this bar's monitor draws of a drag: the icon at the pointer, placed on
+  // the screen, and the workspace it would land on.
+  property string ghostIcon: ""
+  property point ghostPoint: Qt.point(0, 0)
+  property Item dropCell: null
+
+  readonly property var barScreen: root.QsWindow.window ? root.QsWindow.window.screen : null
+
+  // Every bar's copy of this widget.
+  function peers() {
+    var items = root.bar && typeof root.bar.moduleWidgets === "function" ? root.bar.moduleWidgets(root.moduleName) : []
+    return items.length > 0 ? items : [root]
+  }
+
+  // Where a bar's window starts among the monitors.
+  function windowOrigin() {
+    var window = root.QsWindow.window
+    var screen = root.barScreen
+    if (!screen) return Qt.point(0, 0)
+    var position = root.bar ? root.bar.position : "top"
+    return Qt.point(screen.x + (position === "right" ? screen.width - window.width : 0),
+      screen.y + (position === "bottom" ? screen.height - window.height : 0))
+  }
+
+  function appButtonAt(x, y) {
+    for (var i = 0; i < cells.count; i++) {
+      var cell = cells.itemAt(i)
+      for (var j = 0; cell && j < cell.appButtons.count; j++) {
+        var button = cell.appButtons.itemAt(j)
+        if (Util.itemContainsPoint(button, dragArea, x, y)) return button
+      }
+    }
+    return null
+  }
+
+  // The workspace nearest a point in the row, forgiving a pointer that strays
+  // a little off the bar.
+  function cellAt(x, y) {
+    var point = root.mapFromItem(dragArea, x, y)
+    var along = root.vertical ? point.y : point.x
+    var across = root.vertical ? point.x : point.y
+    var length = root.vertical ? root.height : root.width
+    var slack = Style.space(8)
+    if (along < -slack || along > length + slack || across < -root.barSize || across > root.barSize * 2) return null
+
+    var nearest = null
+    var best = Infinity
+    for (var i = 0; i < cells.count; i++) {
+      var cell = cells.itemAt(i)
+      if (!cell) continue
+      var start = root.vertical ? cell.y : cell.x
+      var end = start + (root.vertical ? cell.height : cell.width)
+      var distance = Math.max(start - along, along - end, 0)
+      if (distance < best) {
+        best = distance
+        nearest = cell
+      }
+    }
+    return nearest
+  }
+
+  function showDrag(icon, x, y, from) {
+    var cell = root.cellAt(x, y)
+    root.ghostIcon = icon
+    var origin = root.windowOrigin()
+    var screen = root.barScreen
+    root.ghostPoint = Qt.point(x + origin.x - (screen ? screen.x : 0), y + origin.y - (screen ? screen.y : 0))
+    root.dropCell = cell && cell.modelData !== from ? cell : null
+  }
+
+  function clearDrag() {
+    root.ghostIcon = ""
+    root.dropCell = null
+  }
+
+  function moveDrag(x, y) {
+    var origin = root.windowOrigin()
+    var bars = root.peers()
+    for (var i = 0; i < bars.length; i++) {
+      var other = bars[i].windowOrigin()
+      bars[i].showDrag(root.dragApp.icon, x + origin.x - other.x, y + origin.y - other.y, root.dragFrom)
+    }
+  }
+
+  function endDrag(drop) {
+    var bars = root.peers()
+    for (var i = 0; i < bars.length; i++) {
+      if (drop && root.dragApp && bars[i].dropCell) bars[i].moveWindows(root.dragApp.addresses, bars[i].dropCell.modelData)
+      bars[i].clearDrag()
+    }
+    root.dragging = false
+    root.dragApp = null
+    root.dragFrom = -1
   }
 
   // A wheel notch moves one entry along the row, and a touchpad adds up its
@@ -407,6 +527,104 @@ BarWidget {
   implicitWidth: grid.implicitWidth + trailingGap
   implicitHeight: grid.implicitHeight
 
+  // The bar lays a press handler of its own over every widget, which drags the
+  // whole widget along the bar. This one goes over that, across the window, and
+  // takes only presses that land on an app's icon.
+  MouseArea {
+    id: dragArea
+    parent: root.QsWindow.contentItem || root
+    anchors.fill: parent
+    z: 100
+    visible: root.visible
+    acceptedButtons: Qt.LeftButton
+    cursorShape: root.dragging ? Qt.ClosedHandCursor : undefined
+
+    property Item pressedButton: null
+    property real pressedX: 0
+    property real pressedY: 0
+
+    function release() {
+      if (pressedButton) pressedButton.heldButtons = Qt.NoButton
+      pressedButton = null
+    }
+
+    onPressed: function(mouse) {
+      var button = root.appButtonAt(mouse.x, mouse.y)
+      if (!button) {
+        mouse.accepted = false
+        return
+      }
+      pressedButton = button
+      button.heldButtons = Qt.LeftButton
+      pressedX = mouse.x
+      pressedY = mouse.y
+      root.dragApp = button.modelData
+      root.dragFrom = button.workspaceId
+    }
+
+    onPositionChanged: function(mouse) {
+      if (!root.dragApp) return
+      if (!root.dragging) {
+        if (Math.abs(mouse.x - pressedX) + Math.abs(mouse.y - pressedY) < Style.space(4)) return
+        if (pressedButton) pressedButton.hideOwnTooltip()
+        release()
+        root.dragging = true
+      }
+      root.moveDrag(mouse.x, mouse.y)
+    }
+
+    onReleased: {
+      var button = pressedButton
+      release()
+      if (!root.dragging && button) button.triggerPress(Qt.LeftButton)
+      root.endDrag(root.dragging)
+    }
+
+    onCanceled: {
+      release()
+      root.endDrag(false)
+    }
+  }
+
+  // The dragged icon has a window of its own, over everything on the monitor,
+  // as the bar's would cut it off at the bar's edge.
+  PanelWindow {
+    id: ghostWindow
+    screen: root.barScreen
+    visible: root.ghostIcon !== "" && root.barScreen !== null
+      && root.ghostPoint.x >= 0 && root.ghostPoint.x < root.barScreen.width
+      && root.ghostPoint.y >= 0 && root.ghostPoint.y < root.barScreen.height
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-bar-drag-ghost"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    anchors { top: true; bottom: true; left: true; right: true }
+    // Takes no input, so the pointer stays with the drag.
+    mask: Region {}
+
+    Image {
+      x: root.ghostPoint.x - width / 2
+      y: root.ghostPoint.y - height / 2
+      width: Style.space(16)
+      height: width
+      source: root.ghostIcon
+      sourceSize: Qt.size(width * 2, height * 2)
+      fillMode: Image.PreserveAspectFit
+    }
+  }
+
+  // Lit under the workspace a drop would land on.
+  Rectangle {
+    visible: root.dropCell !== null
+    x: root.dropCell ? root.dropCell.x : 0
+    y: root.dropCell ? root.dropCell.y : 0
+    width: root.dropCell ? root.dropCell.width : 0
+    height: root.dropCell ? root.dropCell.height : 0
+    radius: Style.space(4)
+    color: Util.alpha(Commons.Color.accent, 0.3)
+  }
+
   GridLayout {
     id: grid
     anchors.fill: parent
@@ -416,12 +634,14 @@ BarWidget {
     rowSpacing: root.vertical ? Style.space(2) : 0
 
     Repeater {
+      id: cells
       model: root.workspaceIds()
 
       GridLayout {
         id: cell
         required property int modelData
         required property int index
+        readonly property alias appButtons: appRepeater
 
         readonly property var workspace: root.workspaceById(modelData)
         readonly property var apps: root.appsOn(workspace)
@@ -518,13 +738,17 @@ BarWidget {
         }
 
         Repeater {
+          id: appRepeater
           model: cell.apps
 
           WidgetButton {
             id: appButton
             required property var modelData
+            readonly property int workspaceId: cell.modelData
 
             bar: root.bar
+            // Left behind by a drag, the icon fades until it lands.
+            dimmed: root.dragging && root.dragFrom === workspaceId && root.dragApp !== null && root.dragApp.key === modelData.key
             labelVisible: false
             hasVisualContent: true
             tooltipText: root.tooltipFor(modelData)
